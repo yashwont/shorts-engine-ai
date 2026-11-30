@@ -1,8 +1,63 @@
+
+# Environment variables and sensitive credentials
 .env
-__pycache__/
-*.pyc
-.venv/
+.env.*
+!.env.example
+credentials.json
+secrets.json
+
+# Python virtual environments
 venv/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Generated videos and job data
 output/
+outputs/
+downloads/
+uploads/
+generated/
+jobs/
+cache/
+temp/
+tmp/
+
+# Generated media
 *.mp4
+*.mkv
+*.webm
+*.avi
+*.mov
+*.srt
+*.ass
+
+# Logs
+*.log
+logs/
+
+# Model cache
+.cache/
+models/
+
+# Build artifacts
+build/
+dist/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Operating system files
 .DS_Store
+Thumbs.db
+desktop.ini

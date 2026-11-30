@@ -31,8 +31,40 @@ def main() -> int:
     parser.add_argument("--aspect-ratio", default="9:16", help="Output aspect ratio (default: 9:16)")
     parser.add_argument("--format", default="720", help="Source download resolution: 360 / 480 / 720 / 1080 (default: 720)")
     parser.add_argument("--language", default=None, help="Force Whisper language code, e.g. 'en' (default: auto-detect)")
+    parser.add_argument(
+        "--captions",
+        choices=["none", "pop", "classic", "minimal"],
+        default="none",
+        help="Burn in captions (local mode only; default: none)",
+    )
+    parser.add_argument(
+        "--framing",
+        choices=["fit", "crop"],
+        default="fit",
+        help="fit = whole frame with black bars (default); crop = fill the frame, tracking faces (local mode only)",
+    )
+    parser.add_argument(
+        "--highlights-json",
+        default=None,
+        help="Re-render highlights from a JSON file (a list, or a result file with a 'highlights' key) "
+             "instead of transcribing and asking the LLM again (local mode only)",
+    )
     parser.add_argument("--output-json", default=None, help="Write the full result JSON to this path")
     args = parser.parse_args()
+
+    saved_highlights = None
+    if args.highlights_json:
+        try:
+            with open(args.highlights_json, encoding="utf-8") as f:
+                data = json.load(f)
+            saved_highlights = data["highlights"] if isinstance(data, dict) else data
+            if not saved_highlights or not all(
+                isinstance(h, dict) and "start_time" in h and "end_time" in h for h in saved_highlights
+            ):
+                raise ValueError("expected a non-empty list of highlights with start_time and end_time")
+        except (OSError, ValueError, KeyError) as e:
+            print(f"\nFAILED: could not read --highlights-json: {e}", file=sys.stderr)
+            return 1
 
     try:
         result = generate_shorts(
@@ -42,6 +74,9 @@ def main() -> int:
             download_format=args.format,
             language=args.language,
             mode=args.mode,
+            caption_style=args.captions,
+            framing=args.framing,
+            highlights=saved_highlights,
         )
     except Exception as e:
         print(f"\nFAILED: {e}", file=sys.stderr)
@@ -56,6 +91,10 @@ def main() -> int:
         print(f"\n#{i}  score={s.get('score')}  {s.get('start_time'):.1f}s → {s.get('end_time'):.1f}s")
         print(f"     title:  {s.get('title')}")
         print(f"     hook:   {s.get('hook_sentence')}")
+        if s.get("description"):
+            print(f"     desc:   {s['description']}")
+        if s.get("hashtags"):
+            print(f"     tags:   {' '.join(s['hashtags'])}")
         if s.get("clip_url"):
             print(f"     clip:   {s['clip_url']}")
         else:

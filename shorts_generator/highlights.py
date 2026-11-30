@@ -56,9 +56,12 @@ Rules:
 - {num_clips_instruction}
 - For each highlight, identify the single best "hook_sentence" — the opening line that would make someone stop scrolling
 - Explain in one sentence why this clip is viral ("virality_reason")
+- Write a "title": catchy, under 70 characters, no hashtags in it
+- Write a "description" for the YouTube Short: 1-2 punchy sentences (under 200 characters) that tease the payoff without spoiling it, optionally ending with a question or call to action. Do not include hashtags in the description
+- Provide 5-8 "hashtags": a mix of broad (e.g. #shorts, #viral) and niche tags specific to this clip's topic. Lowercase, no spaces, each starting with #
 
 Respond ONLY with valid JSON (no markdown, no explanation):
-{{"highlights":[{{"title":"string","start_time":float,"end_time":float,"score":int,"hook_sentence":"string","virality_reason":"string"}}]}}"""
+{{"highlights":[{{"title":"string","start_time":float,"end_time":float,"score":int,"hook_sentence":"string","virality_reason":"string","description":"string","hashtags":["#string"]}}]}}"""
 
 
 CHUNK_SIZE_SECONDS = 1200       # 20-min chunks for long videos
@@ -124,6 +127,23 @@ def _coerce_int(value: object, default: int = 0) -> int:
         return default
 
 
+def _clean_hashtags(raw: object, limit: int = 8) -> List[str]:
+    """Normalize to unique '#lowercase' tags; always include #shorts."""
+    if isinstance(raw, str):
+        raw = re.split(r"[,\s]+", raw)
+    if not isinstance(raw, list):
+        raw = []
+    tags: List[str] = []
+    for t in raw:
+        word = re.sub(r"[^\w]", "", str(t).lower())  # drops '#', spaces, punctuation
+        tag = f"#{word}" if word else ""
+        if tag and tag not in tags:
+            tags.append(tag)
+    if "#shorts" not in tags:
+        tags.insert(0, "#shorts")
+    return tags[:limit]
+
+
 def _sanitize_highlights(raw_highlights: object, duration: float) -> List[Dict]:
     """Normalize model output into the expected shape; skip invalid entries."""
     if not isinstance(raw_highlights, list):
@@ -154,6 +174,8 @@ def _sanitize_highlights(raw_highlights: object, duration: float) -> List[Dict]:
                 "score": max(0, min(100, _coerce_int(item.get("score"), default=0))),
                 "hook_sentence": str(item.get("hook_sentence") or "").strip(),
                 "virality_reason": str(item.get("virality_reason") or "").strip(),
+                "description": str(item.get("description") or "").strip(),
+                "hashtags": _clean_hashtags(item.get("hashtags")),
             }
         )
 

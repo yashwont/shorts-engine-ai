@@ -83,10 +83,10 @@ def _resolve_local_path(source: str) -> Optional[str]:
     return None
 
 
-def _existing_download(out_dir: str, video_id: str) -> Optional[str]:
-    """Return a cached download path if we already have this YouTube id."""
+def _existing_download(out_dir: str, video_id: str, fmt: str) -> Optional[str]:
+    """Return a cached download for this video id *at this quality*, if any."""
     for ext in (".mp4", ".mkv", ".webm"):
-        candidate = os.path.join(out_dir, f"source_{video_id}{ext}")
+        candidate = os.path.join(out_dir, f"source_{video_id}_{fmt}p{ext}")
         if os.path.exists(candidate):
             return candidate
     return None
@@ -99,13 +99,18 @@ def download_youtube_local(video_url: str, fmt: str = "720", out_dir: Optional[s
         print(f"[download/local] using local file: {local_path}", flush=True)
         return local_path
 
+    try:
+        fmt = str(int(fmt))  # also keeps the cache filename safe
+    except ValueError:
+        fmt = "720"
+
     yt_dlp = _import_ytdlp()
     out_dir = out_dir or LOCAL_OUTPUT_DIR
     os.makedirs(out_dir, exist_ok=True)
 
     video_id = _extract_youtube_video_id(video_url)
     if video_id:
-        cached = _existing_download(out_dir, video_id)
+        cached = _existing_download(out_dir, video_id, fmt)
         if cached:
             print(f"[download/local] reusing cached download: {cached}", flush=True)
             return cached
@@ -113,7 +118,7 @@ def download_youtube_local(video_url: str, fmt: str = "720", out_dir: Optional[s
     print(f"[download/local] {video_url} @ {fmt}p → {out_dir}/", flush=True)
     ydl_opts = {
         "format": _format_for(fmt),
-        "outtmpl": os.path.join(out_dir, "source_%(id)s.%(ext)s"),
+        "outtmpl": os.path.join(out_dir, f"source_%(id)s_{fmt}p.%(ext)s"),
         "merge_output_format": "mp4",
         "quiet": True,
         "no_warnings": True,
