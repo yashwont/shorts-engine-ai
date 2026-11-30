@@ -2,6 +2,18 @@
 
 Turn a long video into several vertical, viral-ready short clips. This project supports a hosted MuAPI workflow and a self-hosted local workflow, plus a localhost web interface.
 
+[![CI](https://github.com/yashwont/shorts-engine-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/yashwont/shorts-engine-ai/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yashwont/shorts-engine-ai)](https://github.com/yashwont/shorts-engine-ai/releases)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Flask](https://img.shields.io/badge/Flask-Web_Framework-000000?logo=flask)](https://flask.palletsprojects.com/)
+[![FFmpeg](https://img.shields.io/badge/FFmpeg-Video_Processing-007808?logo=ffmpeg)](https://ffmpeg.org/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-Computer_Vision-5C3EE8?logo=opencv)](https://opencv.org/)
+[![Gemini](https://img.shields.io/badge/AI-Gemini-4285F4?logo=googlegemini)](https://ai.google.dev/)
+[![OpenAI](https://img.shields.io/badge/AI-OpenAI-412991)](https://openai.com/)
+[![Dependabot](https://img.shields.io/badge/Dependabot-Enabled-025E8C?logo=dependabot)](https://github.com/yashwont/shorts-engine-ai/pulls)
+[![Platform](https://img.shields.io/badge/Platform-Cross_Platform-blue)](https://github.com/yashwont/shorts-engine-ai)
+
 
 ## Application Preview
 
