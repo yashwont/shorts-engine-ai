@@ -2,8 +2,6 @@
 
 Turn a long video into several vertical, viral-ready short clips. This project supports a hosted MuAPI workflow and a self-hosted local workflow, plus a localhost web interface.
 
-![Shorts Studio](assets/video-demo-thumb.png)
-
 ## Highlights
 
 - **Two engines:** cloud processing with MuAPI or local processing with `yt-dlp`, faster-whisper, OpenAI/Gemini, FFmpeg, and OpenCV
