@@ -2,6 +2,13 @@
 
 Turn a long video into several vertical, viral-ready short clips. This project supports a hosted MuAPI workflow and a self-hosted local workflow, plus a localhost web interface.
 
+
+## Application Preview
+
+![Shorts Engine AI Dashboard](docs/dashboard.png)
+
+The web studio provides an intuitive interface for AI-powered video clipping, configurable aspect ratios, customizable captions, intelligent highlight selection, and local or cloud-based processing.
+
 ## Highlights
 
 - **Two engines:** cloud processing with MuAPI or local processing with `yt-dlp`, faster-whisper, OpenAI/Gemini, FFmpeg, and OpenCV

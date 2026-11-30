@@ -461,7 +461,7 @@ def media(job_id, name):
 def main() -> None:
     host, port = "127.0.0.1", int(os.getenv("UI_PORT", "5000"))
     url = f"http://{host}:{port}"
-    print(f"Shorts Studio running at {url}  (Ctrl+C to stop)", flush=True)
+    print(f"Shorts Engine AI running at {url}  (Ctrl+C to stop)", flush=True)
     if os.getenv("UI_NO_BROWSER") != "1":
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     app.run(host=host, port=port, threaded=True, debug=False)
