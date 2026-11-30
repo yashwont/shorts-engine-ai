@@ -11,6 +11,8 @@ from typing import Optional
 
 from ..config import LOCAL_OUTPUT_DIR
 
+SUPPORTED_FORMATS = {"360", "480", "720", "1080"}
+
 
 def _import_ytdlp():
     try:
@@ -25,10 +27,10 @@ def _import_ytdlp():
 
 def _format_for(fmt: str) -> str:
     """Map our '720' / '1080' shorthand to a yt-dlp format selector."""
-    try:
-        height = int(fmt)
-    except ValueError:
-        height = 720
+    fmt = str(fmt)
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError(f"Unsupported source quality: {fmt!r}.")
+    height = int(fmt)
     return (
         f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
         f"best[height<={height}][ext=mp4]/best"
@@ -63,6 +65,8 @@ def _resolve_local_path(source: str) -> Optional[str]:
     parsed = urlparse(source)
     if parsed.scheme == "file":
         raw_path = unquote(parsed.path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", raw_path):
+            raw_path = raw_path[1:]
         if parsed.netloc and parsed.netloc not in ("", "localhost"):
             raw_path = f"//{parsed.netloc}{raw_path}"
         candidate = Path(raw_path).expanduser()
@@ -94,15 +98,13 @@ def _existing_download(out_dir: str, video_id: str, fmt: str) -> Optional[str]:
 
 def download_youtube_local(video_url: str, fmt: str = "720", out_dir: Optional[str] = None) -> str:
     """Download a remote URL or return a local file path unchanged."""
+    fmt = str(fmt)
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError(f"Unsupported source quality: {fmt!r}.")
     local_path = _resolve_local_path(video_url)
     if local_path:
         print(f"[download/local] using local file: {local_path}", flush=True)
         return local_path
-
-    try:
-        fmt = str(int(fmt))  # also keeps the cache filename safe
-    except ValueError:
-        fmt = "720"
 
     yt_dlp = _import_ytdlp()
     out_dir = out_dir or LOCAL_OUTPUT_DIR

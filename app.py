@@ -8,14 +8,17 @@ browser, and serves the finished clips. Bound to localhost only.
 import json
 import os
 import re
+import signal
 import shutil
-import subprocess
+# Process arguments stay as an argv list; shell parsing is never used.
+import subprocess  # nosec B404
 import sys
 import threading
 import time
 import uuid
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 from werkzeug.utils import secure_filename
@@ -36,6 +39,11 @@ MODES = {"local", "api"}
 CAPTIONS = {"none", "pop", "classic", "minimal"}
 FRAMINGS = {"fit", "crop"}
 LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
+VIDEO_SUFFIXES = {
+    ".3gp", ".avi", ".flv", ".m4v", ".mkv", ".mov", ".mp4",
+    ".mpeg", ".mpg", ".mts", ".m2ts", ".ts", ".webm", ".wmv",
+}
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 MAX_LOG_LINES = 2000
 
 app = Flask(__name__, static_folder=None)
@@ -84,7 +92,7 @@ _load_existing()
 
 
 def _public(job: dict, since: int = 0) -> dict:
-    out = {k: v for k, v in job.items() if k != "log"}
+    out = {k: v for k, v in job.items() if k not in ("log", "source")}
     out["log"] = job["log"][since:]
     out["log_total"] = len(job["log"])
     return out
@@ -112,15 +120,89 @@ def _update_stage(job: dict, line: str) -> None:
         job["clip_progress"] = {"current": int(m.group(1)), "total": int(m.group(2))}
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
+@app.before_request
+def enforce_local_request_origin():
+    """Reject DNS-rebinding hosts and cross-origin browser requests."""
     try:
+        host_header = urlsplit(f"//{request.host}")
+        host = host_header.hostname
+        host_header.port
+    except ValueError:
+        abort(400)
+    if (
+        host not in LOCAL_HOSTS
+        or host_header.username is not None
+        or host_header.password is not None
+    ):
+        abort(400)
+    origin = request.headers.get("Origin")
+    if origin:
+        try:
+            parsed = urlsplit(origin)
+            parsed.port
+        except ValueError:
+            abort(403)
+        if (
+            parsed.scheme != "http"
+            or parsed.netloc.lower() != request.host.lower()
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            abort(403)
+
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Terminate the active rendering process safely."""
+    try:
+        if proc.poll() is not None:
+            return
+
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True)
+            system_root = Path(
+                os.environ.get("SystemRoot", r"C:\Windows")
+            )
+
+            taskkill = system_root / "System32" / "taskkill.exe"
+
+            if taskkill.is_absolute() and taskkill.is_file():
+                # The system utility and each argument are resolved independently of user input.
+                subprocess.run(  # nosec B603
+                    [
+                        str(taskkill),
+                        "/PID",
+                        str(proc.pid),
+                        "/T",
+                        "/F",
+                    ],
+                    capture_output=True,
+                    shell=False,
+                    timeout=15,
+                    check=True,
+                )
+                proc.wait(timeout=15)
+            else:
+                proc.terminate()
         else:
+            os.killpg(proc.pid, signal.SIGTERM)
+
+    except (OSError, subprocess.SubprocessError):
+        try:
             proc.terminate()
-    except OSError:
-        pass
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            proc.kill()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+
 
 
 def _collect_results(job: dict, json_path: Path) -> None:
@@ -169,8 +251,9 @@ def _run_job(job_id: str) -> None:
     json_path = jdir / "result.json"
     opts = job["options"]
 
+    interpreter = Path(sys.executable).resolve(strict=True)
     cmd = [
-        sys.executable, "-u", str(ROOT / "main.py"), job["source"],
+        str(interpreter), "-u", str(ROOT / "main.py"), job["source"],
         "--mode", opts["mode"],
         "--num-clips", str(opts["num_clips"]),
         "--aspect-ratio", opts["aspect_ratio"],
@@ -202,10 +285,12 @@ def _run_job(job_id: str) -> None:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     try:
-        proc = subprocess.Popen(
+        # The CLI path, interpreter, and arguments are fixed or validated before process creation.
+        proc = subprocess.Popen(  # nosec B603
             cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace", creationflags=flags,
+            start_new_session=(os.name != "nt"), shell=False, close_fds=True,
         )
     except OSError as e:
         job.update(status="failed", error=f"Could not start the job: {e}",
@@ -220,18 +305,21 @@ def _run_job(job_id: str) -> None:
     _save(job)
 
     failure = None
-    for raw in proc.stdout:
-        line = raw.rstrip()
-        if not line:
-            continue
-        if line.startswith("FAILED:"):
-            failure = line[len("FAILED:"):].strip()
-        job["log"].append(line)
-        if len(job["log"]) > MAX_LOG_LINES:
-            del job["log"][: len(job["log"]) - MAX_LOG_LINES]
-        _update_stage(job, line)
-    code = proc.wait()
-    _procs.pop(job_id, None)
+    try:
+        with proc.stdout:
+            for raw in proc.stdout:
+                line = raw.rstrip()
+                if not line:
+                    continue
+                if line.startswith("FAILED:"):
+                    failure = line[len("FAILED:"):].strip()
+                job["log"].append(line)
+                if len(job["log"]) > MAX_LOG_LINES:
+                    del job["log"][: len(job["log"]) - MAX_LOG_LINES]
+                _update_stage(job, line)
+        code = proc.wait()
+    finally:
+        _procs.pop(job_id, None)
 
     if job.get("cancel_requested"):
         job.update(status="cancelled", error=None)
@@ -288,9 +376,15 @@ def _parse_options(f, base=None):
     quality = f.get("quality", b.get("quality", "1080"))
     captions = f.get("captions", b.get("captions", "none")) or "none"
     framing = f.get("framing", b.get("framing", "fit")) or "fit"
-    language = (f.get("language", b.get("language") or "") or "").strip()
+    language = f.get("language", b.get("language") or "") or ""
+    if not all(isinstance(value, str) for value in (mode, aspect, quality, captions, framing, language)):
+        return None, ("Options must be text values.", 400)
+    language = language.strip()
     try:
-        num_clips = int(f.get("num_clips", b.get("num_clips", 3)))
+        raw_num_clips = f.get("num_clips", b.get("num_clips", 3))
+        if isinstance(raw_num_clips, bool) or not re.fullmatch(r"\d{1,2}", str(raw_num_clips)):
+            raise ValueError
+        num_clips = int(raw_num_clips)
     except (TypeError, ValueError):
         return None, ("Number of clips must be a number.", 400)
 
@@ -350,26 +444,80 @@ def create_job():
     mode = opts["mode"]
 
     upload = request.files.get("file")
+    uploaded_path = None
     if upload and upload.filename:
         if mode == "api":
             return jsonify(error="Uploaded files need the Local engine."), 400
-        name = secure_filename(upload.filename) or "video.mp4"
-        dest = UPLOAD_DIR / f"{uuid.uuid4().hex[:8]}_{name}"
-        upload.save(dest)
-        source, label = str(dest), upload.filename
+        safe_name = secure_filename(upload.filename) or "video.mp4"
+        suffix = Path(safe_name).suffix.lower()
+        if suffix not in VIDEO_SUFFIXES:
+            return jsonify(error="Unsupported video file type."), 400
+        name = f"{Path(safe_name).stem[:100]}{suffix}"
+        dest = UPLOAD_DIR / f"{uuid.uuid4().hex}_{name}"
+        try:
+            upload.save(dest)
+        except OSError:
+            if dest.exists():
+                dest.unlink()
+            raise
+        uploaded_path = dest
+        source, label = str(dest.resolve()), name
     else:
-        source = (f.get("source") or "").strip().strip('"')
+        source = f.get("source") or ""
+        if not isinstance(source, str):
+            return jsonify(error="Source must be a URL or local video path."), 400
+        source = source.strip().strip('"')
         label = source
         if not source:
             return jsonify(error="Paste a video link or choose a file."), 400
-        is_url = re.match(r"^(https?|file)://", source, re.I)
-        if not is_url and not Path(source).expanduser().is_file():
-            return jsonify(error="That isn't a link and no such file exists."), 400
-        if not is_url and mode == "api":
-            return jsonify(error="Local files need the Local engine."), 400
+        try:
+            parsed = urlsplit(source)
+        except ValueError:
+            return jsonify(error="Source URL is invalid."), 400
+        if len(source) > 2048 or any(ord(char) < 32 for char in source):
+            return jsonify(error="Source is too long or contains invalid characters."), 400
+        if parsed.scheme.lower() in ("http", "https"):
+            if (
+                not parsed.hostname or parsed.username is not None
+                or parsed.password is not None
+            ):
+                return jsonify(error="Source URL is invalid."), 400
+            try:
+                parsed.port
+            except ValueError:
+                return jsonify(error="Source URL is invalid."), 400
+        elif parsed.scheme.lower() == "file":
+            if mode == "api":
+                return jsonify(error="Local files need the Local engine."), 400
+            from shorts_generator.local.downloader import _resolve_local_path
+
+            try:
+                source = _resolve_local_path(source)
+            except (OSError, RuntimeError, ValueError):
+                source = None
+            if not source:
+                return jsonify(error="That local video file does not exist."), 400
+            if Path(source).suffix.lower() not in VIDEO_SUFFIXES:
+                return jsonify(error="Unsupported video file type."), 400
+            label = Path(source).name
+        else:
+            if mode == "api":
+                return jsonify(error="Local files need the Local engine."), 400
+            try:
+                local_path = Path(source).expanduser().resolve(strict=True)
+            except (OSError, ValueError):
+                return jsonify(error="That isn't a link and no such file exists."), 400
+            if not local_path.is_file():
+                return jsonify(error="Local source must be a video file."), 400
+            if local_path.suffix.lower() not in VIDEO_SUFFIXES:
+                return jsonify(error="Unsupported video file type."), 400
+            source = str(local_path)
+            label = local_path.name
 
     job_id, err = _start_job(source, label, opts)
     if err:
+        if uploaded_path is not None and uploaded_path.exists():
+            uploaded_path.unlink()
         return jsonify(error=err[0]), err[1]
     return jsonify(id=job_id), 201
 

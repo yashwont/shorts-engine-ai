@@ -109,7 +109,9 @@ def call_gemini_llm(prompt: str) -> str:
                 last_err = e  # keep the most informative error (the overload, not a 404)
             if model != models[-1]:
                 print(f"[llm] {model} unavailable; falling back to {models[-1]}", flush=True)
-    assert last_err is not None
+    if last_err is None:
+        raise RuntimeError("LLM request failed without a recorded exception")
+
     raise last_err
 
 

@@ -15,7 +15,18 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-from shorts_generator import generate_shorts
+from shorts_generator import config, generate_shorts
+
+
+def _redact_secrets(message: str) -> str:
+    for secret in (
+        config.MUAPI_API_KEY,
+        config.OPENAI_API_KEY,
+        config.GEMINI_API_KEY,
+    ):
+        if secret:
+            message = message.replace(secret, "[REDACTED]")
+    return message
 
 
 def main() -> int:
@@ -79,7 +90,7 @@ def main() -> int:
             highlights=saved_highlights,
         )
     except Exception as e:
-        print(f"\nFAILED: {e}", file=sys.stderr)
+        print(f"\nFAILED: {_redact_secrets(str(e))}", file=sys.stderr)
         return 1
 
     print("\n" + "=" * 72)

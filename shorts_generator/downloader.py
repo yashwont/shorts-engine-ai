@@ -3,6 +3,8 @@ from typing import Dict
 
 from . import muapi
 
+SUPPORTED_FORMATS = {"360", "480", "720", "1080"}
+
 
 def _extract_video_url(result: Dict) -> str:
     """MuAPI result shapes vary by endpoint — try common keys."""
@@ -25,6 +27,9 @@ def _extract_video_url(result: Dict) -> str:
 
 def download_youtube(video_url: str, fmt: str = "720") -> str:
     """Hand a YouTube URL to MuAPI; return a hosted mp4 URL we can read from."""
+    fmt = str(fmt)
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError(f"Unsupported source quality: {fmt!r}.")
     print(f"[download] requesting {video_url} @ {fmt}p", flush=True)
     result = muapi.run(
         "youtube-download",

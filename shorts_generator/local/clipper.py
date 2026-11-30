@@ -10,32 +10,128 @@ Two stages per highlight:
      standard output size, optionally burns in captions, and encodes H.264
      (one lossy encode) while muxing the audio back in.
 """
+import math
 import os
-import subprocess
+import re
+import shutil
+# FFmpeg always receives an absolute executable and an argument vector.
+import subprocess  # nosec B404
+import tempfile
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..config import LOCAL_OUTPUT_DIR
 from .captions import build_ass
 
+def _bounded_int_env(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer.") from exc
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}.")
+    return value
+
+
 # The shorter side of the final video. 1080 gives 1080x1920 for 9:16.
-OUTPUT_SHORT_SIDE = int(os.getenv("LOCAL_OUTPUT_SHORT_SIDE", "1080"))
-OUTPUT_CRF = os.getenv("LOCAL_OUTPUT_CRF", "18")  # lower = better quality, bigger file
+OUTPUT_SHORT_SIDE = _bounded_int_env("LOCAL_OUTPUT_SHORT_SIDE", 1080, 320, 2160)
+OUTPUT_CRF = _bounded_int_env("LOCAL_OUTPUT_CRF", 18, 0, 51)
 # x264 preset: veryfast is ~4x quicker than medium at nearly the same size.
 OUTPUT_PRESET = os.getenv("LOCAL_OUTPUT_PRESET", "veryfast")
+if OUTPUT_PRESET not in {
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow", "placebo",
+}:
+    raise ValueError("LOCAL_OUTPUT_PRESET is not a supported FFmpeg preset.")
 
 # Face tracking: detect on a downscaled frame, every Nth frame. The crop window
 # eases toward the latest detection on every frame, so motion stays smooth.
-DETECT_EVERY = max(1, int(os.getenv("LOCAL_DETECT_EVERY", "3")))
+DETECT_EVERY = _bounded_int_env("LOCAL_DETECT_EVERY", 3, 1, 60)
 DETECT_WIDTH = 480
+MAX_CLIP_SECONDS = 600.0
+MAX_SEEK_SECONDS = 86_400.0
+MAX_RENDER_SECONDS = 900
+MAX_FRAME_PIXELS = 33_177_600
+MAX_FPS = 240.0
 
 
 def _ratio(aspect_ratio: str) -> float:
     """Parse '9:16' → 9/16, '1:1' → 1.0."""
+    if not isinstance(aspect_ratio, str) or not re.fullmatch(r"\d{1,4}:\d{1,4}", aspect_ratio):
+        raise ValueError("Aspect ratio must be written as positive integers, e.g. '9:16'.")
+    w, h = (int(value) for value in aspect_ratio.split(":"))
+    if w <= 0 or h <= 0:
+        raise ValueError("Aspect ratio dimensions must be positive.")
+    ratio = w / h
+    if not math.isfinite(ratio) or not 0.25 <= ratio <= 4.0:
+        raise ValueError("Aspect ratio must be between 1:4 and 4:1.")
+    return ratio
+
+
+def _ffmpeg_path() -> str:
+    """Resolve FFmpeg through PATH once per call and pass only its absolute path."""
+    found = shutil.which("ffmpeg")
+    if not found:
+        raise FileNotFoundError("FFmpeg was not found on PATH.")
+    executable = Path(found).resolve(strict=True)
+    if not executable.is_file():
+        raise FileNotFoundError("The discovered FFmpeg executable is not a file.")
+    return str(executable)
+
+
+def _video_path(path: str) -> Path:
     try:
-        w, h = aspect_ratio.split(":")
-        return float(w) / float(h)
-    except (ValueError, ZeroDivisionError):
-        return 9.0 / 16.0
+        video = Path(path).expanduser().resolve(strict=True)
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError("The input video path is invalid or does not exist.") from exc
+    if not video.is_file():
+        raise ValueError("The input video path must refer to a file.")
+    return video
+
+
+def _output_path(path: str, source: Path) -> Path:
+    try:
+        requested = Path(path).expanduser()
+        if requested.is_symlink():
+            raise ValueError("Output path must not be a symbolic link.")
+        parent = requested.parent.resolve(strict=True)
+        output = parent / requested.name
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError("The output path is invalid.") from exc
+    if not parent.is_dir() or output.suffix.lower() != ".mp4" or output.is_dir():
+        raise ValueError("Output must be an MP4 file in an existing directory.")
+    if output.resolve(strict=False) == source:
+        raise ValueError("The output path must not overwrite the source video.")
+    return output
+
+
+def _validate_times(start: float, end: float) -> Tuple[float, float]:
+    try:
+        start_value, end_value = float(start), float(end)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Clip start and end times must be finite numbers.") from exc
+    if (
+        not math.isfinite(start_value)
+        or not math.isfinite(end_value)
+        or start_value < 0
+        or start_value > MAX_SEEK_SECONDS
+        or end_value > MAX_SEEK_SECONDS
+        or end_value <= start_value
+        or end_value - start_value > MAX_CLIP_SECONDS
+    ):
+        raise ValueError(
+            f"Clip times must be finite, within {MAX_SEEK_SECONDS:g} seconds of the start, "
+            f"ordered, and no more than {MAX_CLIP_SECONDS:g} seconds apart."
+        )
+    return start_value, end_value
+
+
+def _subtitle_filter(ass_path: str) -> str:
+    """Only allow a simple basename in the FFmpeg filtergraph, never user text."""
+    name = Path(ass_path).name
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ass", name, re.IGNORECASE):
+        raise ValueError("Caption file name contains characters unsafe for FFmpeg filters.")
+    return f",subtitles={name}"
 
 
 def _output_size(target_ratio: float) -> Tuple[int, int]:
@@ -45,7 +141,10 @@ def _output_size(target_ratio: float) -> Tuple[int, int]:
         w, h = short, round(short / target_ratio)
     else:
         w, h = round(short * target_ratio), short
-    return w - (w % 2), h - (h % 2)
+    size = (w - (w % 2), h - (h % 2))
+    if max(size) > 8192:
+        raise ValueError("Requested output dimensions exceed 8192 pixels.")
+    return size
 
 
 def _cut_subclip(source_path: str, start: float, end: float, out_path: str) -> str:
@@ -55,7 +154,7 @@ def _cut_subclip(source_path: str, start: float, end: float, out_path: str) -> s
     avoid compounding compression loss.
     """
     cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
+        _ffmpeg_path(), "-y", "-loglevel", "error",
         "-i", source_path,
         "-ss", f"{start:.3f}",
         "-to", f"{end:.3f}",
@@ -65,7 +164,10 @@ def _cut_subclip(source_path: str, start: float, end: float, out_path: str) -> s
         "-c:a", "aac", "-b:a", "192k",
         out_path,
     ]
-    subprocess.run(cmd, check=True)
+    # The executable is discovered once and every FFmpeg option is a separate argument.
+    subprocess.run(  # nosec B603
+        cmd, check=True, shell=False, timeout=MAX_RENDER_SECONDS
+    )
     return out_path
 
 
@@ -93,18 +195,21 @@ def _reframe_fit(
     run_dir = None
     if ass_path:
         run_dir = os.path.dirname(os.path.abspath(ass_path))
-        vf += f",subtitles={os.path.basename(ass_path)}"
+        vf += _subtitle_filter(ass_path)
     cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
+        _ffmpeg_path(), "-y", "-loglevel", "error",
         "-i", os.path.abspath(in_path),
         "-vf", vf,
-        "-c:v", "libx264", "-preset", OUTPUT_PRESET, "-crf", OUTPUT_CRF,
+        "-c:v", "libx264", "-preset", OUTPUT_PRESET, "-crf", str(OUTPUT_CRF),
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-c:a", "aac", "-b:a", "192k",
         os.path.abspath(out_path),
     ]
     try:
-        subprocess.run(cmd, check=True, cwd=run_dir)
+        # The filtergraph contains only generated values and an allowlisted subtitle basename.
+        subprocess.run(  # nosec B603
+            cmd, check=True, cwd=run_dir, shell=False, timeout=MAX_RENDER_SECONDS
+        )
     except BaseException:
         if os.path.exists(out_path):
             try:
@@ -132,14 +237,20 @@ def _reframe_vertical(
 
     target_ratio = _ratio(aspect_ratio)
     cap = cv2.VideoCapture(in_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"could not open {in_path}")
-
     proc = None
     try:
+        if not cap.isOpened():
+            raise RuntimeError("Could not open the input video.")
+
         src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if (
+            src_w <= 0 or src_h <= 0
+            or src_w * src_h > MAX_FRAME_PIXELS
+            or not math.isfinite(fps) or not 0 < fps <= MAX_FPS
+        ):
+            raise ValueError("Video dimensions or frame rate are outside supported limits.")
 
         # Compute the largest crop that fits inside the frame at the target ratio.
         if target_ratio < src_w / src_h:
@@ -164,23 +275,27 @@ def _reframe_vertical(
             # Referenced by bare filename + cwd: avoids Windows drive-letter
             # colons, which the subtitles filter would treat as separators.
             run_dir = os.path.dirname(os.path.abspath(ass_path))
-            vf += f",subtitles={os.path.basename(ass_path)}"
+            vf += _subtitle_filter(ass_path)
 
         # Raw BGR frames in on stdin; audio comes from the cut clip.
         cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
+            _ffmpeg_path(), "-y", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{crop_w}x{crop_h}", "-r", f"{fps:.5f}", "-i", "-",
             "-i", os.path.abspath(in_path),
             "-map", "0:v:0", "-map", "1:a:0?",
             "-vf", vf,
-            "-c:v", "libx264", "-preset", OUTPUT_PRESET, "-crf", OUTPUT_CRF,
+            "-c:v", "libx264", "-preset", OUTPUT_PRESET, "-crf", str(OUTPUT_CRF),
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             "-c:a", "aac", "-b:a", "192k",
             "-shortest",
             os.path.abspath(out_path),
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=run_dir)
+        # Raw frames are streamed to the resolved FFmpeg binary; shell parsing is disabled.
+        proc = subprocess.Popen(  # nosec B603
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            cwd=run_dir, shell=False, close_fds=True,
+        )
 
         face_cascade = cv2.CascadeClassifier(
             cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -225,8 +340,17 @@ def _reframe_vertical(
             except (BrokenPipeError, OSError):
                 break  # ffmpeg exited early; its return code is checked below
 
-        proc.stdin.close()
-        if proc.wait() != 0:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            return_code = proc.wait(timeout=MAX_RENDER_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            raise TimeoutError("FFmpeg exceeded the rendering time limit.") from exc
+        if return_code != 0:
             raise RuntimeError("ffmpeg failed while encoding the cropped clip")
     except BaseException:
         if proc is not None and proc.poll() is None:
@@ -239,6 +363,11 @@ def _reframe_vertical(
                 pass
         raise
     finally:
+        if proc is not None and proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         cap.release()
     return out_path
 
@@ -258,28 +387,35 @@ def crop_clip_local(
     framing: "fit" keeps the whole frame with black bars; "crop" fills the frame
     and tracks faces (cuts off the sides of a wider source).
     """
-    cut_path = out_path + ".cut.mp4"
-    ass_path = out_path + ".ass"
-    try:
-        _cut_subclip(source_path, start_time, end_time, cut_path)
+    source = _video_path(source_path)
+    start_time, end_time = _validate_times(start_time, end_time)
+    _ratio(aspect_ratio)
+    if caption_style not in ("none", "pop", "classic", "minimal"):
+        raise ValueError(f"Unknown caption style: {caption_style!r}.")
+    if framing not in ("fit", "crop"):
+        raise ValueError(f"Unknown framing: {framing!r}.")
+    output = _output_path(out_path, source)
 
+    with tempfile.TemporaryDirectory(prefix="shorts-", dir=str(output.parent)) as work_dir:
+        cut_path = str(Path(work_dir) / "cut.mp4")
+        staged_output = str(Path(work_dir) / "render.mp4")
         ass_used: Optional[str] = None
         if segments and caption_style != "none":
             out_w, out_h = _output_size(_ratio(aspect_ratio))
             ass_text = build_ass(segments, start_time, end_time, out_w, out_h, caption_style)
             if ass_text:
-                with open(ass_path, "w", encoding="utf-8") as f:
+                ass_used = str(Path(work_dir) / "captions.ass")
+                with open(ass_used, "w", encoding="utf-8", newline="\n") as f:
                     f.write(ass_text)
-                ass_used = ass_path
             else:
                 print("[clip/local] no speech in this clip; skipping captions", flush=True)
 
+        _cut_subclip(str(source), start_time, end_time, cut_path)
         reframe = _reframe_fit if framing == "fit" else _reframe_vertical
-        reframe(cut_path, out_path, aspect_ratio, ass_path=ass_used)
-    finally:
-        for p in (cut_path, ass_path):
-            if os.path.exists(p):
-                os.remove(p)
+        reframe(cut_path, staged_output, aspect_ratio, ass_path=ass_used)
+        if not Path(staged_output).is_file() or Path(staged_output).stat().st_size == 0:
+            raise RuntimeError("FFmpeg did not produce a valid output video.")
+        os.replace(staged_output, output)
     return out_path
 
 
@@ -294,6 +430,8 @@ def crop_highlights_local(
 ) -> List[Dict]:
     out_dir = out_dir or LOCAL_OUTPUT_DIR
     os.makedirs(out_dir, exist_ok=True)
+    if len(highlights) > 100:
+        raise ValueError("At most 100 highlight candidates can be rendered.")
     results: List[Dict] = []
     for i, h in enumerate(highlights, 1):
         out_path = os.path.join(out_dir, f"short_{i:02d}.mp4")

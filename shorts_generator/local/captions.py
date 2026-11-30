@@ -9,6 +9,7 @@ Styles:
   classic  white text with a dark outline, short phrases
   minimal  smaller, quieter phrases
 """
+import math
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -27,6 +28,8 @@ def _clip_words(segments: List[Dict], clip_start: float, clip_end: float) -> Lis
     for seg in segments:
         text = (seg.get("text") or "").strip()
         s, e = float(seg["start"]), float(seg["end"])
+        if not math.isfinite(s) or not math.isfinite(e):
+            continue
         if not text or e <= clip_start or s >= clip_end or e <= s:
             continue
         tokens = text.split()
@@ -68,7 +71,8 @@ def _phrases(words: List[Word], style: str) -> List[List[Word]]:
 
 def _esc(text: str) -> str:
     """Make text safe inside an ASS dialogue line."""
-    return text.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    return text.replace("\\", "").replace("{", "(").replace("}", ")")
 
 
 def _t(sec: float) -> str:
