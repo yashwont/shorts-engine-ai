@@ -173,7 +173,12 @@ def detect_content_type(transcript: Dict, llm_fn: LLMFn = call_muapi_llm) -> Dic
 
 def build_transcript_text(transcript: Dict) -> str:
     segments = transcript.get("segments", [])
-    return "\n".join(f"[{s['start']:.1f}s] {s['text'].strip()}" for s in segments)
+    # Chunks are shown to the model with times relative to the chunk start; the
+    # caller adds the chunk offset back to whatever the model returns.
+    offset = transcript.get("_offset", 0)
+    return "\n".join(
+        f"[{max(0.0, s['start'] - offset):.1f}s] {s['text'].strip()}" for s in segments
+    )
 
 
 def chunk_transcript(transcript: Dict) -> List[Dict]:
