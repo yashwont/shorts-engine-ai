@@ -6,6 +6,6 @@ faster-whisper>=1.0.0
 av<17  # PyAV 17+ dropped open(metadata_errors=...) used by faster-whisper
 openai>=1.0.0
 google-genai>=1.0.0
-opencv-python>=4.8.0,<5  # 5.x removed cv2.CascadeClassifier
+opencv-python>=5.1.0.95,<6  # 5.x removed cv2.CascadeClassifier
 # torch is only needed if you want CUDA Whisper. CPU works without it.
 # torch>=2.0
